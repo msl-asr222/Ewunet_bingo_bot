@@ -2,7 +2,7 @@ import logging
 import os
 import sqlite3
 import threading
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from uuid import uuid4
 
@@ -30,6 +30,11 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.environ.get("DB_PATH", "ewunet_bingo.db")
 REGISTRATION_BONUS = Decimal("10.00")
 DEPOSIT_BONUS_RATE = Decimal("0.25")
+MIN_WITHDRAW_BIRR = Decimal("50.00")
+
+TELEBIRR_ACCOUNT = os.environ.get("TELEBIRR_ACCOUNT", "በቅርቡ ይዘጋጃል")
+CBE_ACCOUNT = os.environ.get("CBE_ACCOUNT", "በቅርቡ ይዘጋጃል")
+ACCOUNT_HOLDER = os.environ.get("ACCOUNT_HOLDER", "እውነት ቢንጎ")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -67,6 +72,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             ["🎮 ቢንጎ ይጫወቱ", "💰 ሂሳብ (/balance)"],
+            ["➕ ገንዘብ ማስገባት", "📤 ገንዘብ ማውጣት"],
             ["📜 ህጎች እና መረጃ", "📞 ድጋፍ"],
         ],
         resize_keyboard=True,
@@ -93,6 +99,13 @@ def approve_deposit_tx(
         if exists:
             conn.rollback()
             raise ValueError("Duplicate transaction reference.")
+
+        wallet = conn.execute(
+            "SELECT 1 FROM wallets WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if not wallet:
+            conn.rollback()
+            raise ValueError("User wallet not found.")
 
         conn.execute(
             """
@@ -124,11 +137,56 @@ def approve_deposit_tx(
     return amount_birr, bonus_amount
 
 
+def approve_withdraw_tx(user_id: int, amount_birr: Decimal, tx_ref: str) -> Decimal:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        exists = conn.execute(
+            "SELECT 1 FROM transactions WHERE tx_ref = ?", (tx_ref,)
+        ).fetchone()
+        if exists:
+            conn.rollback()
+            raise ValueError("Duplicate transaction reference.")
+
+        row = conn.execute(
+            "SELECT real_balance FROM wallets WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if not row:
+            conn.rollback()
+            raise ValueError("User wallet not found.")
+
+        current_real = Decimal(str(row["real_balance"]))
+        if current_real < amount_birr:
+            conn.rollback()
+            raise ValueError("Insufficient real balance.")
+
+        conn.execute(
+            """
+            UPDATE wallets
+            SET real_balance = real_balance - ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (str(amount_birr), user_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (tx_ref, user_id, tx_type, amount, status, reference_note)
+            VALUES (?, ?, 'withdraw', ?, 'completed', 'Admin approved withdrawal')
+            """,
+            (tx_ref, user_id, str(amount_birr)),
+        )
+        conn.commit()
+
+    return amount_birr
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.message
     if not user or not message:
         return
+
+    context.user_data.pop("awaiting_withdraw", None)
 
     with get_conn() as conn:
         conn.execute(
@@ -152,14 +210,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     welcome_text = (
         "🎲 እንኳን ወደ እውነት ቢንጎ በደህና መጡ!\n"
-        "ለአዲስ ተመዝጋቢዎች 10.00 ብር ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።"
+        "ለአዲስ ተመዝጋቢዎች 10.00 ብር ቦነስ እና በእያንዳንዱ deposit ላይ 25% ቦነስ ይሰጣል።"
     )
 
     if row and row["phone_verified"]:
-        await message.reply_text(
-            welcome_text,
-            reply_markup=main_menu_keyboard(),
-        )
+        await message.reply_text(welcome_text, reply_markup=main_menu_keyboard())
         return
 
     kb = ReplyKeyboardMarkup(
@@ -249,7 +304,7 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await message.reply_text(
         "✅ ምዝገባ ተሳክቷል!\n"
         "🎁 10.00 ብር ቦነስ ወደ ሂሳብዎ ገብቷል።\n"
-        "በእያንዳንዱ deposit ላይ 25% የመጫወቻ ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።\n"
+        "በእያንዳንዱ deposit ላይ 25% የመጫወቻ ቦነስ ይሰጣል።\n"
         "ሂሳብዎን ለማየት /balance ይጠቀሙ።",
         reply_markup=main_menu_keyboard(),
     )
@@ -277,7 +332,54 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text(
         f"💰 እውነተኛ ባላንስ (Real): {row['real_balance']} ብር\n"
         f"🎁 ቦነስ ባላንስ (Bonus): {row['bonus_balance']} ብር\n"
-        f"📥 ጠቅላላ የተቀመጠ (Deposit): {row['total_deposited']} ብር"
+        f"📥 ጠቅላላ የተቀመጠ (Deposit): {row['total_deposited']} ብር",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def deposit_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.message
+    if not user or not message:
+        return
+
+    context.user_data.pop("awaiting_withdraw", None)
+    await message.reply_text(
+        "➕ ገንዘብ ማስገባት (Deposit):\n"
+        f"• ስም: {ACCOUNT_HOLDER}\n"
+        f"• Telebirr: {TELEBIRR_ACCOUNT}\n"
+        f"• CBE: {CBE_ACCOUNT}\n\n"
+        f"• የእርስዎ User ID: {user.id}\n"
+        "• ቦነስ: በእያንዳንዱ deposit ላይ 25% ተጨማሪ ቦነስ!\n\n"
+        f"ከከፈሉ በኋላ ደረሰኝ (screenshot / reference) ለ @{SUPPORT_USERNAME} ይላኩ።",
+        reply_markup=support_keyboard(),
+    )
+
+
+async def withdraw_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.message
+    if not user or not message:
+        return
+
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT real_balance FROM wallets WHERE user_id = ?", (user.id,)
+        ).fetchone()
+
+    if not row:
+        await message.reply_text("መጀመሪያ /start ብለው ይመዝገቡ።")
+        return
+
+    context.user_data["awaiting_withdraw"] = True
+    await message.reply_text(
+        f"📤 ገንዘብ ማውጣት (Withdraw):\n"
+        f"• የሚወጣ ባላንስ (Real): {row['real_balance']} ብር\n"
+        f"• ዝቅተኛ መጠን: {MIN_WITHDRAW_BIRR} ብር\n\n"
+        "እባክዎ በአንድ መልዕክት መጠን እና አካውንት ያስገቡ:\n"
+        "ምሳሌ: 200 telebirr 0912345678\n"
+        "ወይም: 500 cbe 1000123456789",
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -295,25 +397,106 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
     message = update.message
-    if not message or not message.text:
+    if not user or not message or not message.text:
         return
 
     text = message.text.strip()
+
+    if text == "💰 ሂሳብ (/balance)":
+        await balance(update, context)
+        return
+    if "ገንዘብ ማስገባት" in text:
+        await deposit_info(update, context)
+        return
+    if "ገንዘብ ማውጣት" in text:
+        await withdraw_start(update, context)
+        return
     if "ድጋፍ" in text:
+        context.user_data.pop("awaiting_withdraw", None)
         await support_cmd(update, context)
-    elif "ህጎች" in text:
+        return
+    if "ህጎች" in text:
+        context.user_data.pop("awaiting_withdraw", None)
         await message.reply_text(
             "📜 የእውነት ቢንጎ ህጎች:\n"
             "• የምዝገባ 10.00 ብር ቦነስ አንድ ጊዜ ብቻ ነው።\n"
             "• በ deposit ላይ 25% ቦነስ ይሰጣል።\n"
+            f"• ዝቅተኛ withdraw: {MIN_WITHDRAW_BIRR} ብር (ከ Real balance ብቻ)።\n"
             f"• ለክፍያ እና ድጋፍ @{SUPPORT_USERNAME} ያነጋግሩ።",
             reply_markup=support_keyboard(),
         )
-    elif "ቢንጎ" in text:
+        return
+    if "ቢንጎ" in text:
+        context.user_data.pop("awaiting_withdraw", None)
         await message.reply_text(
             "🎮 ጨዋታው በቅርቡ ይጀምራል። ሂሳብዎን ለማየት /balance ይጠቀሙ።"
         )
+        return
+
+    if context.user_data.get("awaiting_withdraw"):
+        parts = text.split()
+        if len(parts) < 3:
+            await message.reply_text(
+                "❌ ቅርጸት ስህተት ነው። ምሳሌ: 200 telebirr 0912345678"
+            )
+            return
+
+        try:
+            amount_birr = Decimal(parts[0]).quantize(Decimal("0.01"))
+        except InvalidOperation:
+            await message.reply_text("❌ ትክክለኛ የብር መጠን ያስገቡ።")
+            return
+
+        method = parts[1].upper()
+        account_ref = " ".join(parts[2:])
+        if method not in {"TELEBIRR", "CBE"}:
+            await message.reply_text("❌ መንገድ TELEBIRR ወይም CBE ብቻ መሆን አለበት።")
+            return
+
+        if amount_birr < MIN_WITHDRAW_BIRR:
+            await message.reply_text(
+                f"❌ ዝቅተኛ የማውጣት መጠን {MIN_WITHDRAW_BIRR} ብር ነው።"
+            )
+            return
+
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT real_balance FROM wallets WHERE user_id = ?", (user.id,)
+            ).fetchone()
+
+        if not row or Decimal(str(row["real_balance"])) < amount_birr:
+            await message.reply_text("❌ በቂ እውነተኛ ባላንስ (Real) የለዎትም።")
+            return
+
+        context.user_data.pop("awaiting_withdraw", None)
+        req_ref = f"WD-{user.id}-{uuid4().hex[:6]}"
+        await message.reply_text(
+            f"✅ የማውጣት ጥያቄዎ ተልኳል!\n"
+            f"• መጠን: {amount_birr} ብር\n"
+            f"• መንገድ: {method}\n"
+            f"• አካውንት: {account_ref}\n"
+            f"• Ref: {req_ref}",
+            reply_markup=main_menu_keyboard(),
+        )
+
+        try:
+            username_display = f"@{user.username}" if user.username else "N/A"
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    "📤 አዲስ Withdraw ጥያቄ:\n"
+                    f"• User ID: {user.id}\n"
+                    f"• Username: {username_display}\n"
+                    f"• Amount: {amount_birr} ብር\n"
+                    f"• Method: {method}\n"
+                    f"• Account: {account_ref}\n"
+                    f"• Approve: /approve_withdraw {user.id} {amount_birr} {req_ref}"
+                ),
+            )
+        except Exception:
+            pass
 
 
 async def approve_deposit_cmd(
@@ -363,6 +546,47 @@ async def approve_deposit_cmd(
         pass
 
 
+async def approve_withdraw_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = update.effective_user
+    message = update.message
+    if not user or not message or user.id != ADMIN_ID:
+        return
+
+    args = context.args or []
+    if len(args) != 3:
+        await message.reply_text(
+            "አጠቃቀም: /approve_withdraw <user_id> <amount> <tx_ref>"
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+        amount_birr = Decimal(args[1]).quantize(Decimal("0.01"))
+        tx_ref = args[2].strip()
+        if amount_birr <= 0:
+            raise ValueError("Amount must be positive.")
+        deducted = approve_withdraw_tx(target_user_id, amount_birr, tx_ref)
+    except Exception as exc:
+        await message.reply_text(f"❌ ስህተት: {exc}")
+        return
+
+    await message.reply_text(
+        f"✅ Withdraw ተረጋግጧል!\n"
+        f"• User: {target_user_id}\n"
+        f"• Deducted (Real): -{deducted} ብር\n"
+        f"• Ref: {tx_ref}"
+    )
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=f"✅ የ {deducted} ብር withdraw ጥያቄዎ ተፈጽሟል። (Ref: {tx_ref})",
+        )
+    except Exception:
+        pass
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Missing BOT_TOKEN")
@@ -373,6 +597,7 @@ def main() -> None:
     app.add_handler(CommandHandler("balance", balance))
     app.add_handler(CommandHandler("support", support_cmd))
     app.add_handler(CommandHandler("approve_deposit", approve_deposit_cmd))
+    app.add_handler(CommandHandler("approve_withdraw", approve_withdraw_cmd))
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu_text))
     app.run_polling()
