@@ -24,9 +24,10 @@ from telegram.ext import (
 logging.basicConfig(level=logging.INFO)
 
 ADMIN_ID = 5360789672
+SUPPORT_USERNAME = "ewunet_bi_support"
+SUPPORT_URL = f"https://t.me/{SUPPORT_USERNAME}"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.environ.get("DB_PATH", "ewunet_bingo.db")
-SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "Ewunetbingo_support_BOT")
 REGISTRATION_BONUS = Decimal("10.00")
 DEPOSIT_BONUS_RATE = Decimal("0.25")
 
@@ -69,6 +70,12 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
             ["📜 ህጎች እና መረጃ", "📞 ድጋፍ"],
         ],
         resize_keyboard=True,
+    )
+
+
+def support_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("💬 ድጋፍ ያነጋግሩ (@ewunet_bi_support)", url=SUPPORT_URL)]]
     )
 
 
@@ -274,116 +281,100 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if not message:
+        return
+    await message.reply_text(
+        f"📞 የእውነት ቢንጎ ቀጥታ ድጋፍ:\n"
+        f"• Username: @{SUPPORT_USERNAME}\n"
+        f"• ሊንክ: {SUPPORT_URL}\n"
+        "ለ deposit ማረጋገጫ፣ withdraw ወይም ማንኛውም ጥያቄ ከታች ያለውን ቁልፍ ይጫኑ።",
+        reply_markup=support_keyboard(),
+    )
+
+
+async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if not message or not message.text:
+        return
+
+    text = message.text.strip()
+    if "ድጋፍ" in text:
+        await support_cmd(update, context)
+    elif "ህጎች" in text:
+        await message.reply_text(
+            "📜 የእውነት ቢንጎ ህጎች:\n"
+            "• የምዝገባ 10.00 ብር ቦነስ አንድ ጊዜ ብቻ ነው።\n"
+            "• በ deposit ላይ 25% ቦነስ ይሰጣል።\n"
+            f"• ለክፍያ እና ድጋፍ @{SUPPORT_USERNAME} ያነጋግሩ።",
+            reply_markup=support_keyboard(),
+        )
+    elif "ቢንጎ" in text:
+        await message.reply_text(
+            "🎮 ጨዋታው በቅርቡ ይጀምራል። ሂሳብዎን ለማየት /balance ይጠቀሙ።"
+        )
+
+
 async def approve_deposit_cmd(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     user = update.effective_user
     message = update.message
-    if not user or not message:
-        return
-    if user.id != ADMIN_ID:
-        await message.reply_text("Admin only.")
+    if not user or not message or user.id != ADMIN_ID:
         return
 
     args = context.args or []
     if len(args) != 3:
         await message.reply_text(
-            "አጠቃቀም: /approve <user_id> <amount> <tx_ref>\n"
-            "ምሳሌ: /approve 123456789 100 DEP001"
+            "አጠቃቀም: /approve_deposit <user_id> <amount> <tx_ref>"
         )
         return
 
     try:
         target_user_id = int(args[0])
-        amount_birr = Decimal(args[1])
+        amount_birr = Decimal(args[1]).quantize(Decimal("0.01"))
         tx_ref = args[2].strip()
         if amount_birr <= 0:
             raise ValueError("Amount must be positive.")
-    except Exception:
-        await message.reply_text("የተሳሳተ ግብዓት። <user_id> <amount> <tx_ref> ያስገቡ።")
-        return
-
-    try:
-        real_added, bonus_added = approve_deposit_tx(target_user_id, amount_birr, tx_ref)
-    except ValueError:
-        await message.reply_text("ይህ tx_ref ቀድሞ ተመዝግቧል።")
-        return
-    except sqlite3.Error as exc:
-        await message.reply_text(f"የዳታቤዝ ስህተት: {exc}")
+        real_added, bonus_added = approve_deposit_tx(
+            target_user_id, amount_birr, tx_ref
+        )
+    except Exception as exc:
+        await message.reply_text(f"❌ ስህተት: {exc}")
         return
 
     await message.reply_text(
-        f"✅ Deposit ተጸድቋል!\n"
-        f"• ተጠቃሚ: {target_user_id}\n"
+        f"✅ Deposit ተረጋግጧል!\n"
+        f"• User: {target_user_id}\n"
         f"• Real: +{real_added} ብር\n"
-        f"• 25% ቦነስ: +{bonus_added} ብር\n"
+        f"• Bonus (25%): +{bonus_added} ብር\n"
         f"• Ref: {tx_ref}"
     )
-
-
-async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.message
-    if not message or not message.text:
-        return
-    text = message.text.strip()
-
-    if "ሂሳብ" in text:
-        await balance(update, context)
-    elif "ህጎች" in text:
-        await message.reply_text(
-            "📜 የእውነት ቢንጎ ህጎች:\n"
-            "• ካርድ ቁጥር ከ 1–200 ይመረጣል።\n"
-            "• በእያንዳንዱ deposit ላይ 25% የመጫወቻ ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።\n"
-            "• ክፍያ እና ማውጣት በአስተዳዳሪ ማረጋገጫ ይከናወናሉ።"
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=(
+                f"✅ የ {real_added} ብር deposit ተረጋግጧል!\n"
+                f"🎁 {bonus_added} ብር (25%) የመጫወቻ ቦነስ ተጨምሯል።"
+            ),
         )
-    elif "ቢንጎ" in text:
-        await message.reply_text(
-            "🎮 የቢንጎ ዙር ክፍል በዝግጅት ላይ ነው። ለአሁን /balance በማለት ሂሳብዎን ያረጋግጡ።"
-        )
-    elif "ድጋፍ" in text:
-        support_handle = SUPPORT_USERNAME.lstrip("@").strip() or "Ewunetbingo_support_BOT"
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "💬 ድጋፍ ቦትን ያነጋግሩ",
-                        url=f"https://t.me/{support_handle}",
-                    )
-                ]
-            ]
-        )
-        await message.reply_text(
-            "📞 ለእርዳታ ከታች ያለውን ቁልፍ ተጭነው የድጋፍ ቦቱን ያነጋግሩ።",
-            reply_markup=kb,
-        )
-
-
-async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    message = update.message
-    if not user or not message:
-        return
-    if user.id != ADMIN_ID:
-        await message.reply_text("Admin only.")
-        return
-    await message.reply_text(
-        "Admin verified. (Ewunet Bingo Bot online)\n"
-        "Deposit ለማጽደቅ: /approve <user_id> <amount> <tx_ref>"
-    )
+    except Exception:
+        pass
 
 
 def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("Missing BOT_TOKEN environment variable.")
+        raise RuntimeError("Missing BOT_TOKEN")
     init_db()
     start_health_server()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("balance", balance))
-    app.add_handler(CommandHandler("admin", admin_cmd))
-    app.add_handler(CommandHandler("approve", approve_deposit_cmd))
+    app.add_handler(CommandHandler("support", support_cmd))
+    app.add_handler(CommandHandler("approve_deposit", approve_deposit_cmd))
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu_text))
     app.run_polling()
 
 
