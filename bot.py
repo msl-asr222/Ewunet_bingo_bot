@@ -21,6 +21,7 @@ ADMIN_ID = 5360789672
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.environ.get("DB_PATH", "ewunet_bingo.db")
 REGISTRATION_BONUS = Decimal("10.00")
+DEPOSIT_BONUS_RATE = Decimal("0.25")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -54,6 +55,61 @@ def init_db() -> None:
             conn.executescript(f.read())
 
 
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            ["🎮 ቢንጎ ይጫወቱ", "💰 ሂሳብ (/balance)"],
+            ["📜 ህጎች እና መረጃ", "📞 ድጋፍ"],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def approve_deposit_tx(
+    user_id: int, amount_birr: Decimal, tx_ref: str
+) -> tuple[Decimal, Decimal]:
+    bonus_amount = (amount_birr * DEPOSIT_BONUS_RATE).quantize(Decimal("0.01"))
+    bonus_tx_ref = f"DEPBONUS-{tx_ref}"
+
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        exists = conn.execute(
+            "SELECT 1 FROM transactions WHERE tx_ref = ?", (tx_ref,)
+        ).fetchone()
+        if exists:
+            conn.rollback()
+            raise ValueError("Duplicate transaction reference.")
+
+        conn.execute(
+            """
+            UPDATE wallets
+            SET real_balance = real_balance + ?,
+                bonus_balance = bonus_balance + ?,
+                total_deposited = total_deposited + ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (str(amount_birr), str(bonus_amount), str(amount_birr), user_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (tx_ref, user_id, tx_type, amount, status, reference_note)
+            VALUES (?, ?, 'deposit', ?, 'completed', 'Admin approved deposit')
+            """,
+            (tx_ref, user_id, str(amount_birr)),
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions (tx_ref, user_id, tx_type, amount, status, reference_note)
+            VALUES (?, ?, 'bonus_grant', ?, 'completed', '25% deposit play bonus')
+            """,
+            (bonus_tx_ref, user_id, str(bonus_amount)),
+        )
+        conn.commit()
+
+    return amount_birr, bonus_amount
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.message
@@ -80,10 +136,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ).fetchone()
         conn.commit()
 
+    welcome_text = (
+        "🎲 እንኳን ወደ እውነት ቢንጎ በደህና መጡ!\n"
+        "ለአዲስ ተመዝጋቢዎች 10.00 ብር ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።"
+    )
+
     if row and row["phone_verified"]:
         await message.reply_text(
-            "እንኳን ወደ Ewunet Bingo Bot በደህና መጡ!\n"
-            "ሂሳብዎን ለማየት /balance ይጠቀሙ።"
+            welcome_text,
+            reply_markup=main_menu_keyboard(),
         )
         return
 
@@ -93,8 +154,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         one_time_keyboard=True,
     )
     await message.reply_text(
-        "ለመመዝገብ እና የ 10.00 ብር የመጀመሪያ ቦነስ ለማግኘት እባክዎ ስልክ ቁጥርዎን ያረጋግጡ።\n"
-        "ማሳሰቢያ፡ ቦነሱ ለመጫወት ብቻ ነው፤ በቦነስ የተገኘን ገንዘብ ለማውጣት ቅድሚያ 100.00 ብር deposit ያስፈልጋል።",
+        welcome_text + "\n\nለመመዝገብ እባክዎ ከታች ያለውን ቁልፍ ተጭነው ስልክ ቁጥርዎን ያረጋግጡ።",
         reply_markup=kb,
     )
 
@@ -138,7 +198,10 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
             if user_row and user_row["bonus_claimed"]:
                 conn.rollback()
-                await message.reply_text("ቀድሞ ተመዝግበዋል፤ የ 10.00 ብር ቦነስ አንድ ጊዜ ብቻ ነው።")
+                await message.reply_text(
+                    "ቀድሞ ተመዝግበዋል፤ የ 10.00 ብር ቦነስ አንድ ጊዜ ብቻ ነው።",
+                    reply_markup=main_menu_keyboard(),
+                )
                 return
 
             conn.execute(
@@ -171,8 +234,10 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await message.reply_text(
         "✅ ምዝገባ ተሳክቷል!\n"
-        "🎁 10.00 ብር ቦነስ (ለመጫወት ብቻ) ወደ ሂሳብዎ ገብቷል።\n"
-        "ሂሳብዎን ለማየት /balance ይጠቀሙ።"
+        "🎁 10.00 ብር ቦነስ ወደ ሂሳብዎ ገብቷል።\n"
+        "በእያንዳንዱ deposit ላይ 25% የመጫወቻ ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።\n"
+        "ሂሳብዎን ለማየት /balance ይጠቀሙ።",
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -202,6 +267,76 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def approve_deposit_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = update.effective_user
+    message = update.message
+    if not user or not message:
+        return
+    if user.id != ADMIN_ID:
+        await message.reply_text("Admin only.")
+        return
+
+    args = context.args or []
+    if len(args) != 3:
+        await message.reply_text(
+            "አጠቃቀም: /approve <user_id> <amount> <tx_ref>\n"
+            "ምሳሌ: /approve 123456789 100 DEP001"
+        )
+        return
+
+    try:
+        target_user_id = int(args[0])
+        amount_birr = Decimal(args[1])
+        tx_ref = args[2].strip()
+        if amount_birr <= 0:
+            raise ValueError("Amount must be positive.")
+    except Exception:
+        await message.reply_text("የተሳሳተ ግብዓት። <user_id> <amount> <tx_ref> ያስገቡ።")
+        return
+
+    try:
+        real_added, bonus_added = approve_deposit_tx(target_user_id, amount_birr, tx_ref)
+    except ValueError:
+        await message.reply_text("ይህ tx_ref ቀድሞ ተመዝግቧል።")
+        return
+    except sqlite3.Error as exc:
+        await message.reply_text(f"የዳታቤዝ ስህተት: {exc}")
+        return
+
+    await message.reply_text(
+        f"✅ Deposit ተጸድቋል!\n"
+        f"• ተጠቃሚ: {target_user_id}\n"
+        f"• Real: +{real_added} ብር\n"
+        f"• 25% ቦነስ: +{bonus_added} ብር\n"
+        f"• Ref: {tx_ref}"
+    )
+
+
+async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if not message or not message.text:
+        return
+    text = message.text.strip()
+
+    if "ሂሳብ" in text:
+        await balance(update, context)
+    elif "ህጎች" in text:
+        await message.reply_text(
+            "📜 የእውነት ቢንጎ ህጎች:\n"
+            "• ካርድ ቁጥር ከ 1–200 ይመረጣል።\n"
+            "• በእያንዳንዱ deposit ላይ 25% የመጫወቻ ቦነስ እና ለንቁ ተጫዋቾች በየጊዜው ቦነስ ይሰጣል።\n"
+            "• ክፍያ እና ማውጣት በአስተዳዳሪ ማረጋገጫ ይከናወናሉ።"
+        )
+    elif "ቢንጎ" in text:
+        await message.reply_text(
+            "🎮 የቢንጎ ዙር ክፍል በዝግጅት ላይ ነው። ለአሁን /balance በማለት ሂሳብዎን ያረጋግጡ።"
+        )
+    elif "ድጋፍ" in text:
+        await message.reply_text("📞 ለእርዳታ እባክዎ የቦቱን አስተዳዳሪ ያነጋግሩ።")
+
+
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.message
@@ -210,7 +345,10 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user.id != ADMIN_ID:
         await message.reply_text("Admin only.")
         return
-    await message.reply_text("Admin verified. (Ewunet Bingo Bot online)")
+    await message.reply_text(
+        "Admin verified. (Ewunet Bingo Bot online)\n"
+        "Deposit ለማጽደቅ: /approve <user_id> <amount> <tx_ref>"
+    )
 
 
 def main() -> None:
@@ -222,7 +360,9 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("balance", balance))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("approve", approve_deposit_cmd))
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
     app.run_polling()
 
 
