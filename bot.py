@@ -6,7 +6,13 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from uuid import uuid4
 
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -20,6 +26,7 @@ logging.basicConfig(level=logging.INFO)
 ADMIN_ID = 5360789672
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.environ.get("DB_PATH", "ewunet_bingo.db")
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "Ewunetbingo_support_BOT")
 REGISTRATION_BONUS = Decimal("10.00")
 DEPOSIT_BONUS_RATE = Decimal("0.25")
 
@@ -334,7 +341,21 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "🎮 የቢንጎ ዙር ክፍል በዝግጅት ላይ ነው። ለአሁን /balance በማለት ሂሳብዎን ያረጋግጡ።"
         )
     elif "ድጋፍ" in text:
-        await message.reply_text("📞 ለእርዳታ እባክዎ የቦቱን አስተዳዳሪ ያነጋግሩ።")
+        support_handle = SUPPORT_USERNAME.lstrip("@").strip() or "Ewunetbingo_support_BOT"
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "💬 ድጋፍ ቦትን ያነጋግሩ",
+                        url=f"https://t.me/{support_handle}",
+                    )
+                ]
+            ]
+        )
+        await message.reply_text(
+            "📞 ለእርዳታ ከታች ያለውን ቁልፍ ተጭነው የድጋፍ ቦቱን ያነጋግሩ።",
+            reply_markup=kb,
+        )
 
 
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
